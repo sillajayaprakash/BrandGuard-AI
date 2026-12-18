@@ -202,6 +202,7 @@ async function runServerRouteTests() {
   ]);
   const revisionRows = [];
   const brandRuleRows = new Map();
+  let databaseWriteCount = 0;
   let failRevisionQueries = false;
   let ignoreRevisionDeletes = false;
   let failRoleLookup = false;
@@ -218,6 +219,7 @@ async function runServerRouteTests() {
         return new Response(JSON.stringify(row ? [{ rules: row.rules, updated_at: row.updated_at }] : []), { status: 200 });
       }
       if ((init.method || 'GET') === 'POST') {
+        databaseWriteCount++;
         const inputRow = JSON.parse(init.body);
         const row = { ...inputRow, updated_at: new Date().toISOString() };
         brandRuleRows.set(`${row.owner_id}:${row.preset_id}`, row);
@@ -236,18 +238,21 @@ async function runServerRouteTests() {
       if (method === 'HEAD') return new Response(null, { status: 200, headers: { 'Content-Range': `0-${matching.length - 1}/${matching.length}` } });
       if (method === 'GET') return new Response(JSON.stringify(matching), { status: 200, headers: { 'Content-Type': 'application/json' } });
       if (method === 'POST') {
+        databaseWriteCount++;
         const now = new Date().toISOString();
         const row = { id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(revisionRows.length + 1).padStart(12, '0')}`, created_at: now, reviewed_by: null, reviewed_at: null, ...JSON.parse(init.body) };
         revisionRows.unshift(row);
         return new Response(JSON.stringify(row), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
       if (method === 'PATCH') {
+        databaseWriteCount++;
         const row = matching.find(item => !request.searchParams.get('status') || item.status === 'draft');
         if (!row) return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
         Object.assign(row, JSON.parse(init.body));
         return new Response(JSON.stringify(row), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (method === 'DELETE') {
+        databaseWriteCount++;
         const deletedRows = [];
         if (!ignoreRevisionDeletes) {
           for (let i = revisionRows.length - 1; i >= 0; i--) {
@@ -310,12 +315,14 @@ async function runServerRouteTests() {
         return new Response(JSON.stringify({ role }), { status: 200 });
       }
       if (method === 'POST') {
+        databaseWriteCount++;
         const row = JSON.parse(init.body);
         roleRows.set(row.user_id, row.role);
         return new Response(JSON.stringify({ ...row, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }), { status: 201 });
       }
     }
     if (requestUrl.startsWith(`${process.env.SUPABASE_URL}/rest/v1/rpc/brandguard_assign_user_role`)) {
+      databaseWriteCount++;
       const args = JSON.parse(init.body);
       const currentRole = roleRows.get(args.p_user_id);
       const admins = [...roleRows].filter(([, role]) => role === 'admin');
@@ -595,6 +602,27 @@ async function runServerRouteTests() {
       body: JSON.stringify({ revisionId: draftRevision.data.revision.id, status: 'approved' })
     });
     assert.equal(deniedReview.status, 403);
+
+    const anotherUsersDraft = await requestJson(`${baseUrl}/api/revisions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer other-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'draft', content: 'Another user\'s draft' })
+    });
+    assert.equal(anotherUsersDraft.status, 201);
+    const targetRevision = revisionRows.find(row => row.id === anotherUsersDraft.data.revision.id);
+    const targetBeforeDeniedReview = { ownerId: targetRevision.owner_id, status: targetRevision.status };
+    const writesBeforeDeniedReview = databaseWriteCount;
+    const deniedChangesRequested = await requestJson(`${baseUrl}/api/revisions`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revisionId: targetRevision.id, status: 'changes_requested', notes: 'Please revise.' })
+    });
+    assert.equal(deniedChangesRequested.status, 403);
+    assert.equal(targetRevision.status, targetBeforeDeniedReview.status);
+    assert.equal(targetRevision.owner_id, targetBeforeDeniedReview.ownerId);
+    assert.equal(databaseWriteCount, writesBeforeDeniedReview);
+    console.log('  ✔ [PASS] Normal users cannot request changes on another user\'s revision or write to the database');
+
     const deniedDraftWrite = await requestJson(`${baseUrl}/api/revisions`, {
       method: 'POST', headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ revisionId: draftRevision.data.revision.id, status: 'draft', content: 'Attacker edit' })
