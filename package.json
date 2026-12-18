@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
-    "test": "node test/checker.test.js && node test/gemini.test.js && node test/claimVerifier.test.js && node test/visualChecker.test.js && node test/comments.test.js && node test/auth.test.js && node test/roles.test.js && node test/workflow.test.js && node test/disposableFixtureSafety.test.js"
+    "build": "node -e \"const fs=require('fs'),cp=require('child_process'),path=require('path');for(const dir of ['lib','public/js','test']){for(const file of fs.readdirSync(dir).filter(f=>f.endsWith('.js'))){cp.execFileSync(process.execPath,['--check',path.join(dir,file)],{stdio:'inherit'})}}cp.execFileSync(process.execPath,['--check','server.js'],{stdio:'inherit'})\"",
+    "test": "node test/checker.test.js && node test/gemini.test.js && node test/claimVerifier.test.js && node test/visualChecker.test.js && node test/comments.test.js && node test/auth.test.js && node test/roles.test.js && node test/workflow.test.js && node test/security.test.js && node test/disposableFixtureSafety.test.js && node test/rulesManager.test.js && node test/rateLimiter.test.js && node test/pagination.test.js"
   },
   "keywords": [
     "brand-governance",

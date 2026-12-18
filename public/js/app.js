@@ -16,6 +16,7 @@
     activeRevisionId: null,
     lastAuthenticatedUserId: null,
     appInitialized: false,
+    authInitializationComplete: false,
     issueFilter: 'all',
     workflowStatus: 'draft', // 'draft', 'approved', 'changes_requested'
     isChecking: false,
@@ -25,6 +26,7 @@
   // DOM Elements Cache
   const dom = {
     authGate: document.getElementById('authGate'),
+    authLoading: document.getElementById('authLoading'),
     appContainer: document.getElementById('app'),
     authMessage: document.getElementById('authMessage'),
     authGateTitle: document.getElementById('authGateTitle'),
@@ -43,6 +45,9 @@
     roleManagementModal: document.getElementById('roleManagementModal'),
     roleManagementList: document.getElementById('roleManagementList'),
     roleManagementMessage: document.getElementById('roleManagementMessage'),
+    roleUsersPaginationStatus: document.getElementById('roleUsersPaginationStatus'),
+    previousRoleUsersPageBtn: document.getElementById('previousRoleUsersPageBtn'),
+    nextRoleUsersPageBtn: document.getElementById('nextRoleUsersPageBtn'),
     refreshRoleUsersBtn: document.getElementById('refreshRoleUsersBtn'),
     closeRoleManagementBtn: document.getElementById('closeRoleManagementBtn'),
     roleManagementDoneBtn: document.getElementById('roleManagementDoneBtn'),
@@ -56,6 +61,9 @@
     exportPdfBtn: document.getElementById('exportPdfBtn'),
     ruleCountBadge: document.getElementById('ruleCountBadge'),
     revCountBadge: document.getElementById('revCountBadge'),
+    revisionPaginationStatus: document.getElementById('revisionPaginationStatus'),
+    previousRevisionPageBtn: document.getElementById('previousRevisionPageBtn'),
+    nextRevisionPageBtn: document.getElementById('nextRevisionPageBtn'),
 
     // Editor Area
     contentInput: document.getElementById('contentInput'),
@@ -172,6 +180,8 @@
     toastContainer: document.getElementById('toastContainer')
   };
 
+  let roleUsersPage = 1;
+
   /**
    * Helper: Show Toast Notification
    */
@@ -214,15 +224,25 @@
     dom.authMessage.className = `auth-message${type ? ` auth-message-${type}` : ''}`;
   }
 
-  async function loadRoleManagementUsers() {
+  async function loadRoleManagementUsers(page = roleUsersPage) {
     if (state.authRole !== 'admin') return;
+    roleUsersPage = page;
     dom.roleManagementMessage.textContent = 'Loading accounts…';
     dom.roleManagementList.replaceChildren();
     try {
-      const response = await window.BrandGuardAuth.apiFetch('/api/admin/users');
+      const response = await window.BrandGuardAuth.apiFetch(`/api/admin/users?page=${roleUsersPage}&pageSize=25`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not load accounts.');
-      dom.roleManagementMessage.textContent = `${result.users.length} account(s) shown.`;
+      const paging = result.pagination || { page: roleUsersPage, pageSize: 25, total: null, hasMore: false };
+      roleUsersPage = paging.page;
+      const start = result.users.length ? (paging.page - 1) * paging.pageSize + 1 : 0;
+      const end = (paging.page - 1) * paging.pageSize + result.users.length;
+      dom.roleManagementMessage.textContent = paging.total === null
+        ? `Showing accounts ${start}–${end}${paging.hasMore ? ' or more' : ''}.`
+        : `Showing accounts ${start}–${end} of ${paging.total}.`;
+      dom.roleUsersPaginationStatus.textContent = `Page ${paging.page}${paging.hasMore ? ' · more accounts available' : ''}`;
+      dom.previousRoleUsersPageBtn.disabled = paging.page <= 1;
+      dom.nextRoleUsersPageBtn.disabled = !paging.hasMore;
       result.users.forEach(user => {
         const row = document.createElement('div');
         row.className = 'role-management-row';
@@ -285,12 +305,18 @@
 
   function setAuthenticatedUser(user) {
     const previousUser = state.authenticatedUser;
+    const previousUserId = previousUser?.id || null;
+    const nextUserId = user?.id || null;
+    if (previousUserId !== nextUserId) {
+      window.BrandRulesManager.clearOwnerState(nextUserId);
+    }
     state.authenticatedUser = user || null;
     const authenticated = Boolean(user && user.id);
     state.authRole = authenticated && ['user', 'reviewer', 'admin'].includes(user.role) ? user.role : 'user';
     if (authenticated) state.lastAuthenticatedUserId = user.id;
     else if (previousUser) state.lastAuthenticatedUserId = previousUser.id;
     dom.authGate.hidden = authenticated;
+    dom.authLoading.hidden = state.authInitializationComplete;
     dom.appContainer.inert = !authenticated;
     if (authenticated && state.authRole === 'admin') {
       dom.appContainer.dataset.authRole = 'admin';
@@ -312,6 +338,11 @@
       state.analysisReport = null;
       state.analysisContentSnapshot = '';
       dom.issuesList.replaceChildren();
+    }
+    if (authenticated && previousUserId !== nextUserId && state.appInitialized) {
+      window.BrandRulesManager.init(state.activePresetKey, nextUserId).catch(error => {
+        console.warn('[BrandGuard] Could not reload account brand rules.', error);
+      });
     }
   }
 
@@ -401,11 +432,15 @@
 
   function watchAuthStateChanges() {
     window.BrandGuardAuth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_OUT' || !session) {
-        setAuthenticatedUser(null);
+      // initialize() already handles the initial session before this listener is attached.
+      if (event === 'INITIAL_SESSION') return;
+      if (event === 'SIGNED_OUT') {
+        if (state.authenticatedUser) setAuthenticatedUser(null);
         return;
       }
-      if (['INITIAL_SESSION', 'SIGNED_IN', 'TOKEN_REFRESHED', 'USER_UPDATED'].includes(event)) {
+      if (session && ['SIGNED_IN', 'USER_UPDATED'].includes(event)) {
+        // Refresh events for the same identity do not need a second role lookup or UI transition.
+        if (event === 'SIGNED_IN' && session.user?.id === state.authenticatedUser?.id) return;
         // Keep the Supabase callback synchronous; verify identity after it returns.
         setTimeout(() => {
           establishAuthenticatedUser().catch(() => setAuthenticatedUser(null));
@@ -778,10 +813,11 @@
 
     filtered.forEach(issue => {
       const card = document.createElement('div');
-      card.className = `issue-card severity-${issue.severity}`;
+      const safeSeverity = String(issue.severity || 'advisory').replace(/[^a-z0-9_-]/gi, '');
+      card.className = `issue-card severity-${safeSeverity}`;
 
-      const severityBadgeClass = `badge-${issue.severity}`;
-      const severityLabel = issue.severity.toUpperCase();
+      const severityBadgeClass = `badge-${safeSeverity}`;
+      const severityLabel = safeSeverity.toUpperCase();
 
       card.innerHTML = `
         <div class="issue-card-header">
@@ -807,7 +843,7 @@
             ${issue.suggestedCorrection ? `Suggested: <strong>"${escapeHtml(issue.suggestedCorrection)}"</strong>` : '<em>Manual review advised</em>'}
           </div>
           ${issue.canAutoFix ? `
-            <button class="btn-fix" data-issue-id="${issue.id}">
+            <button class="btn-fix" data-issue-id="${escapeHtml(issue.id)}">
               ✨ Apply Fix
             </button>
           ` : ''}
@@ -1085,16 +1121,16 @@
       tr.innerHTML = `
         <td>
           <label class="switch">
-            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="forbidden" data-id="${rule.id}">
+            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="forbidden" data-id="${escapeHtml(rule.id)}">
             <span class="slider round"></span>
           </label>
         </td>
         <td><strong>${escapeHtml(rule.phrase)}</strong></td>
-        <td><span class="issue-category-badge badge-${rule.severity}">${rule.severity.toUpperCase()}</span></td>
+        <td><span class="issue-category-badge badge-${escapeHtml(String(rule.severity).replace(/[^a-z0-9_-]/gi, ''))}">${escapeHtml(String(rule.severity).toUpperCase())}</span></td>
         <td>${escapeHtml(rule.explanation || '—')}</td>
         <td><code>${escapeHtml(rule.suggested || 'Manual review')}</code></td>
         <td>
-          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="forbidden" data-id="${rule.id}" title="Delete rule">
+          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="forbidden" data-id="${escapeHtml(rule.id)}" title="Delete rule">
             🗑️
           </button>
         </td>
@@ -1112,16 +1148,16 @@
       tr.innerHTML = `
         <td>
           <label class="switch">
-            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="claims" data-id="${rule.id}">
+            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="claims" data-id="${escapeHtml(rule.id)}">
             <span class="slider round"></span>
           </label>
         </td>
         <td><code>${escapeHtml(rule.pattern)}</code></td>
-        <td><span class="issue-category-badge badge-${rule.severity}">${rule.severity.toUpperCase()}</span></td>
+        <td><span class="issue-category-badge badge-${escapeHtml(String(rule.severity).replace(/[^a-z0-9_-]/gi, ''))}">${escapeHtml(String(rule.severity).toUpperCase())}</span></td>
         <td>${escapeHtml(rule.explanation || '—')}</td>
         <td><code>${escapeHtml(rule.suggested || 'Substantiate claim')}</code></td>
         <td>
-          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="claims" data-id="${rule.id}" title="Delete rule">
+          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="claims" data-id="${escapeHtml(rule.id)}" title="Delete rule">
             🗑️
           </button>
         </td>
@@ -1139,14 +1175,14 @@
       tr.innerHTML = `
         <td>
           <label class="switch">
-            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="preferred" data-id="${rule.id}">
+            <input type="checkbox" ${rule.disabled ? '' : 'checked'} data-action="toggle-rule" data-type="preferred" data-id="${escapeHtml(rule.id)}">
             <span class="slider round"></span>
           </label>
         </td>
         <td><s>${escapeHtml(rule.phrase)}</s></td>
         <td><strong style="color: var(--success);">${escapeHtml(rule.preferred)}</strong></td>
         <td>
-          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="preferred" data-id="${rule.id}" title="Delete rule">
+          <button class="btn btn-outline btn-sm" data-action="delete-rule" data-type="preferred" data-id="${escapeHtml(rule.id)}" title="Delete rule">
             🗑️
           </button>
         </td>
@@ -1167,11 +1203,25 @@
    */
   function renderHistoryList() {
     const revisions = window.BrandHistoryManager.getRevisions();
+    const paging = window.BrandHistoryManager.getPagination();
     updateBadges();
 
     dom.revisionsList.innerHTML = '';
+    const start = revisions.length ? (paging.page - 1) * paging.pageSize + 1 : 0;
+    const end = (paging.page - 1) * paging.pageSize + revisions.length;
+    const totalLabel = Number.isInteger(paging.total) ? ` of ${paging.total}` : '';
+    dom.revisionPaginationStatus.textContent = revisions.length
+      ? `Showing revisions ${start}–${end}${totalLabel}. Page ${paging.page}${paging.hasMore ? ' · more available' : ''}`
+      : `No revisions on this page${paging.page > 1 ? ` (page ${paging.page})` : ''}${totalLabel}.`;
+    dom.previousRevisionPageBtn.disabled = paging.page <= 1;
+    dom.nextRevisionPageBtn.disabled = !paging.hasMore;
     if (revisions.length === 0) {
-      dom.revisionsList.innerHTML = `
+      dom.revisionsList.innerHTML = paging.page > 1 ? `
+        <div class="empty-state">
+          <p class="empty-title">No revisions on this page</p>
+          <p class="empty-subtitle">Use Previous to return to the available revision history.</p>
+        </div>
+      ` : `
         <div class="empty-state">
           <span class="empty-icon">📜</span>
           <p class="empty-title">No revisions saved yet</p>
@@ -1204,10 +1254,10 @@
         </div>
 
         <div class="rev-actions">
-          <button class="btn btn-outline btn-sm" data-action="view-diff" data-id="${rev.id}">
+          <button class="btn btn-outline btn-sm" data-action="view-diff" data-id="${escapeHtml(rev.id)}">
             👁️ View Snapshot
           </button>
-          <button class="btn btn-primary btn-sm" data-action="restore-rev" data-id="${rev.id}">
+          <button class="btn btn-primary btn-sm" data-action="restore-rev" data-id="${escapeHtml(rev.id)}">
             ↩️ Restore
           </button>
         </div>
@@ -1568,6 +1618,20 @@
       await loadRoleManagementUsers();
     });
     dom.refreshRoleUsersBtn.addEventListener('click', loadRoleManagementUsers);
+    dom.previousRoleUsersPageBtn.addEventListener('click', () => loadRoleManagementUsers(Math.max(1, roleUsersPage - 1)));
+    dom.nextRoleUsersPageBtn.addEventListener('click', () => loadRoleManagementUsers(roleUsersPage + 1));
+    dom.previousRevisionPageBtn.addEventListener('click', async () => {
+      const page = window.BrandHistoryManager.getPagination().page;
+      if (page <= 1) return;
+      await window.BrandHistoryManager.init(state.authenticatedUser.id, page - 1);
+      renderHistoryList();
+    });
+    dom.nextRevisionPageBtn.addEventListener('click', async () => {
+      const paging = window.BrandHistoryManager.getPagination();
+      if (!paging.hasMore) return;
+      await window.BrandHistoryManager.init(state.authenticatedUser.id, paging.page + 1);
+      renderHistoryList();
+    });
     dom.closeRoleManagementBtn.addEventListener('click', () => dom.roleManagementModal.classList.remove('active'));
     dom.roleManagementDoneBtn.addEventListener('click', () => dom.roleManagementModal.classList.remove('active'));
 
@@ -2049,8 +2113,8 @@
     if (state.appInitialized) return;
     state.appInitialized = true;
 
-    // 1. Initialize rules & history
-    window.BrandRulesManager.init(state.activePresetKey);
+    // 1. Initialize rules & history. setAuthenticatedUser handles later account changes.
+    await window.BrandRulesManager.init(state.activePresetKey, state.authenticatedUser?.id || null);
     try {
       await window.BrandHistoryManager.init(state.authenticatedUser.id);
     } catch (error) {
@@ -2091,6 +2155,7 @@
     registerAuthListeners();
     try {
       const authState = await window.BrandGuardAuth.initialize();
+      state.authInitializationComplete = true;
       watchAuthStateChanges();
       if (authState.user) {
         setAuthenticatedUser(authState.user);
@@ -2100,6 +2165,7 @@
         showAuthMode('login');
       }
     } catch (error) {
+      state.authInitializationComplete = true;
       setAuthenticatedUser(null);
       setAuthMessage(error.message || 'Authentication is unavailable. Try again later.', 'error');
       dom.loginForm.querySelector('button[type="submit"]').disabled = true;

@@ -2,6 +2,9 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { createSupabaseAuth } = require('../lib/auth.js');
 const browserAuthApi = require('../public/js/auth.js');
+const checker = require('../lib/checker.js');
+const visualChecker = require('../lib/visualChecker.js');
+const geminiChecker = require('../lib/geminiChecker.js');
 
 function run(name, test) {
   return Promise.resolve().then(test).then(() => {
@@ -43,6 +46,28 @@ async function requestJson(url, options = {}) {
     });
     request.on('error', reject);
     if (body) request.write(body);
+    request.end();
+  });
+}
+
+function requestChunks(url, chunks, headers = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const request = http.request(url, { method: 'POST', headers }, response => {
+      let result = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { result += chunk; });
+      response.on('end', () => {
+        settled = true;
+        let data = null;
+        try { data = result ? JSON.parse(result) : null; } catch {}
+        resolve({ status: response.statusCode, headers: response.headers, data });
+      });
+    });
+    request.on('error', error => {
+      if (!settled) reject(error);
+    });
+    for (const chunk of chunks) request.write(chunk);
     request.end();
   });
 }
@@ -128,15 +153,47 @@ async function runServerRouteTests() {
     APP_ORIGIN: process.env.APP_ORIGIN,
     SUPABASE_URL: process.env.SUPABASE_URL,
     SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
-    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GEMINI_MAX_INPUT_CHARS: process.env.GEMINI_MAX_INPUT_CHARS,
+    GEMINI_USER_REQUEST_LIMIT: process.env.GEMINI_USER_REQUEST_LIMIT,
+    GEMINI_USER_WINDOW_MS: process.env.GEMINI_USER_WINDOW_MS,
+    RATE_LIMIT_REDIS_REST_URL: process.env.RATE_LIMIT_REDIS_REST_URL,
+    RATE_LIMIT_REDIS_REST_TOKEN: process.env.RATE_LIMIT_REDIS_REST_TOKEN,
+    RENDER_EXTERNAL_HOSTNAME: process.env.RENDER_EXTERNAL_HOSTNAME
   };
   const originalFetch = global.fetch;
+  const originalConsoleError = console.error;
+  const originalAnalyzeContent = checker.analyzeContent;
+  const originalVisualAnalyzer = visualChecker.analyzeVisual;
+  const originalGeminiAnalyzer = geminiChecker.analyzeWithGemini;
+  const apiErrorLogs = [];
+  console.error = (...args) => apiErrorLogs.push(args.map(value => String(value)).join(' '));
+  let visualProcessorCalls = 0;
+  let processedVisualHtml = null;
+  let geminiProcessorCalls = 0;
+  visualChecker.analyzeVisual = async ({ html }) => {
+    visualProcessorCalls++;
+    processedVisualHtml = html;
+    return { success: true, visualFindings: [], a11yFindings: [], score: 100, status: 'compliant' };
+  };
+  geminiChecker.analyzeWithGemini = async () => {
+    geminiProcessorCalls++;
+    return { success: true, score: 95, findings: [] };
+  };
   process.env.PORT = '0';
   process.env.NODE_ENV = 'test';
   process.env.APP_ORIGIN = '';
   process.env.SUPABASE_URL = 'https://auth-project.example.test';
   process.env.SUPABASE_ANON_KEY = 'sb_publishable_test_only';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'server-only-test-credential';
+  process.env.GEMINI_API_KEY = 'gemini-test-credential';
+  process.env.GEMINI_MAX_INPUT_CHARS = '20000';
+  process.env.GEMINI_USER_REQUEST_LIMIT = '2';
+  process.env.GEMINI_USER_WINDOW_MS = '60000';
+  delete process.env.RATE_LIMIT_REDIS_REST_URL;
+  delete process.env.RATE_LIMIT_REDIS_REST_TOKEN;
+  delete process.env.RENDER_EXTERNAL_HOSTNAME;
   const roleRows = new Map([
     ['verified-user-1', 'user'],
     ['verified-user-2', 'reviewer'],
@@ -144,14 +201,33 @@ async function runServerRouteTests() {
     ['88888888-8888-4888-8888-888888888888', 'reviewer']
   ]);
   const revisionRows = [];
+  const brandRuleRows = new Map();
   let failRevisionQueries = false;
   let ignoreRevisionDeletes = false;
   let failRoleLookup = false;
 
   global.fetch = async (input, init = {}) => {
     const requestUrl = String(input);
+    if (requestUrl.startsWith(`${process.env.SUPABASE_URL}/rest/v1/brandguard_rules`)) {
+      const request = new URL(requestUrl);
+      const ownerId = (request.searchParams.get('owner_id') || '').replace(/^eq\./, '');
+      const presetId = (request.searchParams.get('preset_id') || '').replace(/^eq\./, '');
+      const key = `${ownerId}:${presetId}`;
+      if ((init.method || 'GET') === 'GET') {
+        const row = brandRuleRows.get(key);
+        return new Response(JSON.stringify(row ? [{ rules: row.rules, updated_at: row.updated_at }] : []), { status: 200 });
+      }
+      if ((init.method || 'GET') === 'POST') {
+        const inputRow = JSON.parse(init.body);
+        const row = { ...inputRow, updated_at: new Date().toISOString() };
+        brandRuleRows.set(`${row.owner_id}:${row.preset_id}`, row);
+        return new Response(JSON.stringify({ rules: row.rules, updated_at: row.updated_at }), { status: 200 });
+      }
+    }
     if (requestUrl.startsWith(`${process.env.SUPABASE_URL}/rest/v1/brandguard_revisions`)) {
-      if (failRevisionQueries) return new Response(JSON.stringify({ message: 'mock revision database failure' }), { status: 500 });
+      if (failRevisionQueries) return new Response(JSON.stringify({
+        message: 'mock revision failure Bearer bearer-canary password=password-canary api_key=api-key-canary submitted-content-canary'
+      }), { status: 500 });
       const request = new URL(requestUrl);
       const method = init.method || 'GET';
       const ownerFilter = request.searchParams.get('owner_id');
@@ -218,7 +294,11 @@ async function runServerRouteTests() {
       const method = init.method || 'GET';
       if (failRoleLookup) return new Response(JSON.stringify({ message: 'mock role lookup failure' }), { status: 500 });
       if (method === 'GET' && request.searchParams.get('select') === 'user_id,role') {
-        return new Response(JSON.stringify([...roleRows].map(([user_id, role]) => ({ user_id, role }))), { status: 200 });
+        const filter = request.searchParams.get('user_id') || '';
+        const ids = filter.startsWith('in.(') ? filter.slice(4, -1).split(',') : null;
+        return new Response(JSON.stringify([...roleRows]
+          .filter(([user_id]) => !ids || ids.includes(user_id))
+          .map(([user_id, role]) => ({ user_id, role }))), { status: 200 });
       }
       if (method === 'GET' && request.searchParams.get('select') === 'user_id') {
         return new Response(JSON.stringify([...roleRows].filter(([, role]) => role === 'admin').map(([user_id]) => ({ user_id }))), { status: 200 });
@@ -254,12 +334,15 @@ async function runServerRouteTests() {
     if (requestUrl.startsWith(`${process.env.SUPABASE_URL}/auth/v1/admin/users`)) {
       const request = new URL(requestUrl);
       if (request.searchParams.has('page')) {
-        return new Response(JSON.stringify({ users: [
+        const page = Number(request.searchParams.get('page') || 1);
+        const perPage = Number(request.searchParams.get('per_page') || 50);
+        const users = [
           { id: 'verified-user-1', email: 'verified@example.test' },
           { id: 'verified-user-2', email: 'reviewer@example.test' },
           { id: 'verified-admin-1', email: 'admin@example.test' },
           { id: '88888888-8888-4888-8888-888888888888', email: 'reviewer2@example.test' }
-        ] }), { status: 200 });
+        ];
+        return new Response(JSON.stringify({ users: users.slice((page - 1) * perPage, page * perPage) }), { status: 200 });
       }
       const targetId = request.pathname.split('/').at(-1);
       return new Response(JSON.stringify({ user: { id: targetId, email: `${targetId}@example.test` } }), { status: 200 });
@@ -275,20 +358,141 @@ async function runServerRouteTests() {
     const baseUrl = `http://127.0.0.1:${address.port}`;
     process.env.APP_ORIGIN = baseUrl;
 
+    const geminiUrl = `${baseUrl}/api/ai-check`;
+    const geminiBody = text => JSON.stringify({ text, userId: 'client-selected-account' });
+    const unauthenticatedGemini = await requestJson(geminiUrl, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: geminiBody('Valid marketing content.')
+    });
+    assert.equal(unauthenticatedGemini.status, 401);
+    assert.equal(geminiProcessorCalls, 0, 'unauthenticated request must not invoke Gemini');
+
+    const oversizedGemini = await requestJson(geminiUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: geminiBody('x'.repeat(20_001))
+    });
+    assert.equal(oversizedGemini.status, 413);
+    assert.equal(geminiProcessorCalls, 0, 'oversized request must not invoke Gemini');
+
+    const chunkedOversizedBody = JSON.stringify({ text: 'z'.repeat(5 * 1024 * 1024) });
+    const chunkedOversizedGemini = await requestChunks(geminiUrl, [
+      chunkedOversizedBody.slice(0, 2 * 1024 * 1024),
+      chunkedOversizedBody.slice(2 * 1024 * 1024, 4 * 1024 * 1024),
+      chunkedOversizedBody.slice(4 * 1024 * 1024)
+    ], {
+      Authorization: 'Bearer verified-user-token',
+      'Content-Type': 'application/json',
+      'Transfer-Encoding': 'chunked'
+    });
+    assert.equal(chunkedOversizedGemini.status, 413);
+    assert.equal(geminiProcessorCalls, 0, 'chunked oversized request must not invoke Gemini');
+
+    const malformedGemini = await requestJson(geminiUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: '{'
+    });
+    assert.equal(malformedGemini.status, 400);
+    assert.equal(geminiProcessorCalls, 0);
+
+    const validGeminiRequest = () => requestJson(geminiUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: geminiBody('A reasonable amount of marketing content.')
+    });
+    const validGeminiOne = await validGeminiRequest();
+    const validGeminiTwo = await validGeminiRequest();
+    assert.equal(validGeminiOne.status, 200);
+    assert.equal(validGeminiTwo.status, 200);
+    assert.equal(geminiProcessorCalls, 2);
+
+    const limitedGemini = await validGeminiRequest();
+    assert.equal(limitedGemini.status, 429);
+    assert.equal(limitedGemini.data.code, 'GEMINI_USAGE_LIMIT');
+    assert.ok(Number(limitedGemini.headers['retry-after']) > 0);
+    assert.equal(geminiProcessorCalls, 2, 'limited request must not invoke Gemini');
+
+    const otherAccountGemini = await requestJson(geminiUrl, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer other-user-token', 'Content-Type': 'application/json' },
+      body: geminiBody('A separate verified account request.')
+    });
+    assert.equal(otherAccountGemini.status, 200, 'usage bucket must be keyed to verified identity, not body userId');
+    assert.equal(geminiProcessorCalls, 3);
+
+    const visualBoundary = 'brandguard-test-boundary';
+    const makeVisualBody = (html, close = true) => [
+      `--${visualBoundary}\r\nContent-Disposition: form-data; name="html"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${html}\r\n`,
+      `--${visualBoundary}\r\nContent-Disposition: form-data; name="preset"\r\n\r\napexTech\r\n`,
+      close ? `--${visualBoundary}--\r\n` : ''
+    ].join('');
+    const visualHeaders = {
+      Authorization: 'Bearer verified-user-token',
+      'Content-Type': `multipart/form-data; boundary=${visualBoundary}`
+    };
+    const validVisualHtml = `<main>${'v'.repeat(visualChecker.MAX_HTML_CHARS - 13)}</main>`;
+    const validVisualBody = makeVisualBody(validVisualHtml);
+    const validVisual = await requestJson(`${baseUrl}/api/visual-check`, {
+      method: 'POST', headers: visualHeaders, body: validVisualBody
+    });
+    assert.equal(validVisual.status, 200);
+    assert.equal(visualProcessorCalls, 1);
+    assert.equal(processedVisualHtml, validVisualHtml);
+
+    const overLimitVisualBody = makeVisualBody('x'.repeat(220_000));
+    const overLimitVisual = await requestJson(`${baseUrl}/api/visual-check`, {
+      method: 'POST', headers: visualHeaders, body: overLimitVisualBody
+    });
+    assert.equal(overLimitVisual.status, 413);
+    assert.equal(visualProcessorCalls, 1, 'oversized request must not reach the visual processor');
+
+    const chunkedVisualBody = makeVisualBody('y'.repeat(220_000));
+    const chunkedVisual = await requestChunks(`${baseUrl}/api/visual-check`, [
+      chunkedVisualBody.slice(0, 80_000),
+      chunkedVisualBody.slice(80_000, 160_000),
+      chunkedVisualBody.slice(160_000)
+    ], { ...visualHeaders, 'Transfer-Encoding': 'chunked' });
+    assert.equal(chunkedVisual.status, 413);
+    assert.equal(visualProcessorCalls, 1, 'chunked oversized request must not reach the visual processor');
+
+    const malformedVisual = await requestJson(`${baseUrl}/api/visual-check`, {
+      method: 'POST', headers: visualHeaders,
+      body: makeVisualBody('<main>missing closing multipart delimiter', false)
+    });
+    assert.equal(malformedVisual.status, 400);
+    assert.equal(malformedVisual.data.code, 'MALFORMED_MULTIPART');
+    assert.equal(visualProcessorCalls, 1, 'malformed multipart request must not reach the visual processor');
+
     const health = await requestJson(`${baseUrl}/api/health`);
     assert.equal(health.status, 200);
+    assert.match(health.headers['x-request-id'], /^[0-9a-f-]{36}$/i);
 
     const config = await requestJson(`${baseUrl}/api/auth/config`);
     assert.equal(config.status, 200);
+    assert.match(config.headers['x-request-id'], /^[0-9a-f-]{36}$/i);
+    assert.notEqual(config.headers['x-request-id'], health.headers['x-request-id']);
     assert.deepEqual(Object.keys(config.data).sort(), ['publishableKey', 'supabaseUrl']);
 
     const sdkBundle = await requestJson(`${baseUrl}/vendor/supabase-2.110.0.js`);
     assert.equal(sdkBundle.status, 200);
 
+    const traversalAttempts = [
+      '/%2e%2e/.env',
+      '/%2e%2e%2f.env',
+      '/..%2f.env',
+      '/.env'
+    ];
+    for (const attemptedPath of traversalAttempts) {
+      const traversal = await requestJson(`${baseUrl}${attemptedPath}`);
+      assert.notEqual(traversal.status, 200);
+      assert.doesNotMatch(traversal.data?.error || '', /SUPABASE|SECRET|KEY/i);
+    }
+
     const missingCheck = await requestJson(`${baseUrl}/api/check`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
     assert.equal(missingCheck.status, 401);
+    assert.match(missingCheck.headers['x-request-id'], /^[0-9a-f-]{36}$/i);
     const missingRevisions = await requestJson(`${baseUrl}/api/revisions`);
     assert.equal(missingRevisions.status, 401);
     const missingAdmin = await requestJson(`${baseUrl}/api/admin/users`);
@@ -318,6 +522,28 @@ async function runServerRouteTests() {
       body: JSON.stringify({ text: 'A normal draft for audit.' })
     });
     assert.equal(userAudit.status, 200);
+
+    const validBrandRules = {
+      name: 'Test brand',
+      forbiddenPhrases: [{ id: 'rule-1', phrase: 'guaranteed', severity: 'warning' }],
+      preferredPhrases: [{ id: 'rule-2', phrase: 'fast', preferred: 'quick' }]
+    };
+    const savedBrandRules = await requestJson(`${baseUrl}/api/brand-rules`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId: 'apexTech', rules: validBrandRules })
+    });
+    assert.equal(savedBrandRules.status, 200);
+    assert.deepEqual(savedBrandRules.data.rules, validBrandRules);
+    assert.equal(brandRuleRows.has('verified-user-1:apexTech'), true);
+
+    const invalidBrandRules = await requestJson(`${baseUrl}/api/brand-rules`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId: 'apexTech', rules: { forbiddenPhrases: 'must be an array' } })
+    });
+    assert.equal(invalidBrandRules.status, 400);
+    assert.match(invalidBrandRules.data.error, /invalid fields/i);
 
     const userApproval = await requestJson(`${baseUrl}/api/revisions`, {
       method: 'POST',
@@ -353,6 +579,17 @@ async function runServerRouteTests() {
     const revisionStorageFailure = await requestJson(`${baseUrl}/api/revisions`, { headers: { Authorization: 'Bearer verified-user-token' } });
     failRevisionQueries = false;
     assert.equal(revisionStorageFailure.status, 503);
+    const storageLog = JSON.parse(apiErrorLogs.at(-1));
+    assert.deepEqual(storageLog, {
+      event: 'api_error',
+      requestId: revisionStorageFailure.headers['x-request-id'],
+      method: 'GET',
+      route: '/api/revisions',
+      statusCode: 503,
+      errorCode: 'REVISION_STORE_UNAVAILABLE',
+      errorType: 'Error'
+    });
+    assert.doesNotMatch(apiErrorLogs.join('\n'), /bearer-canary|password-canary|api-key-canary|submitted-content-canary/i);
     const deniedReview = await requestJson(`${baseUrl}/api/revisions`, {
       method: 'POST', headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ revisionId: draftRevision.data.revision.id, status: 'approved' })
@@ -426,6 +663,40 @@ async function runServerRouteTests() {
     const adminList = await requestJson(`${baseUrl}/api/admin/users`, { headers: { Authorization: 'Bearer admin-token' } });
     assert.equal(adminList.status, 200);
     assert.equal(adminList.data.users.find(user => user.id === 'verified-user-1').role, 'user');
+    assert.equal(adminList.data.pagination.page, 1);
+    assert.equal(adminList.data.pagination.total, null);
+    const adminListPageTwo = await requestJson(`${baseUrl}/api/admin/users?page=2&pageSize=2`, { headers: { Authorization: 'Bearer admin-token' } });
+    assert.equal(adminListPageTwo.status, 200);
+    assert.equal(adminListPageTwo.data.users.length, 2);
+    assert.equal(adminListPageTwo.data.pagination.hasMore, false);
+    const invalidAdminPage = await requestJson(`${baseUrl}/api/admin/users?page=0`, { headers: { Authorization: 'Bearer admin-token' } });
+    assert.equal(invalidAdminPage.status, 400);
+
+    const denialLogCount = apiErrorLogs.length;
+    const directForbidden = await requestJson(`${baseUrl}/api/admin/users`, { headers: { Authorization: 'Bearer verified-user-token' } });
+    assert.equal(directForbidden.status, 403);
+    const directInvalid = await requestJson(`${baseUrl}/api/revisions?page=0`, { headers: { Authorization: 'Bearer verified-user-token' } });
+    assert.equal(directInvalid.status, 400);
+    assert.equal(apiErrorLogs.length, denialLogCount, 'expected 4xx outcomes must not be logged as internal failures');
+
+    checker.analyzeContent = () => {
+      throw new Error('Bearer bearer-canary password=password-canary api_key=api-key-canary submitted-content-canary');
+    };
+    const internalFailure = await requestJson(`${baseUrl}/api/check`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'submitted-content-canary' })
+    });
+    checker.analyzeContent = originalAnalyzeContent;
+    assert.equal(internalFailure.status, 500);
+    assert.deepEqual(internalFailure.data, { error: 'Internal server error.' });
+    const internalLog = JSON.parse(apiErrorLogs.at(-1));
+    assert.equal(internalLog.requestId, internalFailure.headers['x-request-id']);
+    assert.equal(internalLog.method, 'POST');
+    assert.equal(internalLog.route, '/api/check');
+    assert.equal(internalLog.statusCode, 500);
+    assert.equal(internalLog.errorCode, 'UNCLASSIFIED');
+    assert.doesNotMatch(apiErrorLogs.join('\n'), /bearer-canary|password-canary|api-key-canary|submitted-content-canary/i);
     const adminApproval = await requestJson(`${baseUrl}/api/revisions`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-token', 'Content-Type': 'application/json' },
@@ -505,8 +776,27 @@ async function runServerRouteTests() {
     });
     assert.equal(allowedOrigin.status, 204);
     assert.equal(allowedOrigin.headers['access-control-allow-origin'], restartedUrl);
+
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    delete require.cache[require.resolve('../server.js')];
+    process.env.NODE_ENV = 'production';
+    server = require('../server.js');
+    if (!server.listening) await new Promise(resolve => server.once('listening', resolve));
+    const productionUrl = `http://127.0.0.1:${server.address().port}`;
+    process.env.APP_ORIGIN = productionUrl;
+    const noSharedLimiter = await requestJson(`${productionUrl}/api/check`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer verified-user-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Should fail closed without a shared rate-limit store.' })
+    });
+    assert.equal(noSharedLimiter.status, 503);
+    assert.match(noSharedLimiter.data.error, /rate limiting is temporarily unavailable/i);
   } finally {
     global.fetch = originalFetch;
+    console.error = originalConsoleError;
+    checker.analyzeContent = originalAnalyzeContent;
+    visualChecker.analyzeVisual = originalVisualAnalyzer;
+    geminiChecker.analyzeWithGemini = originalGeminiAnalyzer;
     if (server && server.listening) await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     Object.entries(savedEnv).forEach(([key, value]) => {
       if (value === undefined) delete process.env[key];

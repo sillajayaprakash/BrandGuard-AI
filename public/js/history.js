@@ -6,19 +6,29 @@
 window.BrandHistoryManager = (function () {
   let currentUserId = null;
   let revisions = [];
+  let pagination = { page: 1, pageSize: 25, total: null, hasMore: false };
 
-  async function init(userId = currentUserId) {
-    currentUserId = userId || null;
+  async function init(userId = currentUserId, requestedPage) {
+    const nextUserId = userId || null;
+    const page = Number.isInteger(requestedPage) && requestedPage > 0
+      ? requestedPage
+      : (nextUserId === currentUserId ? pagination.page : 1);
+    currentUserId = nextUserId;
     if (!currentUserId || !window.BrandGuardAuth) throw new Error('Sign in to load revision history.');
-    const response = await window.BrandGuardAuth.apiFetch('/api/revisions');
+    const response = await window.BrandGuardAuth.apiFetch(`/api/revisions?page=${page}&pageSize=${pagination.pageSize}`);
     const result = await response.json().catch(() => ({}));
     if (!response.ok || !Array.isArray(result.revisions)) throw new Error(result.error || 'Could not load revision history.');
     revisions = result.revisions;
+    pagination = result.pagination || { page, pageSize: pagination.pageSize, total: null, hasMore: false };
     return revisions;
   }
 
   function getRevisions() {
     return revisions;
+  }
+
+  function getPagination() {
+    return { ...pagination };
   }
 
   async function addRevision(snapshot) {
@@ -54,6 +64,7 @@ window.BrandHistoryManager = (function () {
       throw new Error(result.error || 'The server could not confirm this review action.');
     }
     revisions.unshift(result.revision);
+    if (pagination.total !== null) pagination.total++;
     return result.revision;
   }
 
@@ -74,13 +85,19 @@ window.BrandHistoryManager = (function () {
     const response = await window.BrandGuardAuth.apiFetch('/api/revisions', { method: 'DELETE' });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.error || 'Could not clear your revisions.');
-    await init(currentUserId);
-    const remainingOwned = revisions.filter(revision => revision.ownerId === currentUserId).length;
+    await init(currentUserId, 1);
+    let remainingOwned = 0;
+    while (true) {
+      remainingOwned += revisions.filter(revision => revision.ownerId === currentUserId).length;
+      if (!pagination.hasMore || remainingOwned > 0) break;
+      await init(currentUserId, pagination.page + 1);
+    }
     console.info('[BrandGuard] Revision history reload completed.', {
       visibleRevisionCount: revisions.length,
       remainingOwnedCount: remainingOwned
     });
     if (remainingOwned > 0) throw new Error('Revision deletion could not be confirmed. Your history was reloaded from the server.');
+    if (pagination.page !== 1) await init(currentUserId, 1);
     return revisions;
   }
 
@@ -183,6 +200,7 @@ window.BrandHistoryManager = (function () {
   return {
     init,
     getRevisions,
+    getPagination,
     addRevision,
     saveDraft,
     addRevisionConfirmed,

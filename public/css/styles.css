@@ -143,6 +143,12 @@ body {
 }
 
 /* App Container */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 .app-container {
   max-width: 1440px;
   width: 100%;
@@ -466,6 +472,50 @@ body {
 @media (max-width: 580px) {
   .kpi-overview-bar {
     grid-template-columns: 1fr;
+  }
+
+  .app-container {
+    width: 100%;
+    max-width: 100%;
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+
+  .app-header,
+  .header-actions,
+  .studio-grid,
+  .main-content,
+  .card,
+  .editor-column,
+  .report-column {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .header-actions {
+    width: 100%;
+  }
+
+  .preset-selector-group,
+  .preset-selector-group .select-wrapper,
+  .preset-dropdown {
+    width: 100%;
+  }
+
+  .preset-selector-group {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .editor-actions-bar,
+  .workflow-actions,
+  .left-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .nav-tabs {
+    max-width: 100%;
   }
 }
 
@@ -1469,6 +1519,41 @@ button:focus-visible,
 }
 
 /* Supabase authentication gate and account controls */
+.auth-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 10001;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: var(--bg-canvas);
+}
+
+.auth-loading[hidden] {
+  display: none !important;
+}
+
+.auth-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.auth-loading-spinner {
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--brand-primary);
+  border-radius: 50%;
+  animation: auth-loading-spin 0.8s linear infinite;
+}
+
+@keyframes auth-loading-spin {
+  to { transform: rotate(360deg); }
+}
+
 .auth-gate {
   position: fixed;
   inset: 0;
@@ -1482,6 +1567,7 @@ button:focus-visible,
 }
 
 .auth-gate[hidden],
+.auth-loading[hidden],
 .auth-form[hidden],
 .auth-user-controls[hidden] {
   display: none !important;
@@ -3043,5 +3129,26 @@ input:checked + .slider:before {
 
   .comparison-panel.panel-b {
     border-bottom: none;
+  }
+}
+.pagination-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1rem;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+
+.pagination-controls > div {
+  display: flex;
+  gap: 0.5rem;
+}
+
+@media (max-width: 540px) {
+  .pagination-controls {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }

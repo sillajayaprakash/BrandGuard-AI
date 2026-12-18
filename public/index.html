@@ -8,7 +8,13 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🛡️</text></svg>">
 </head>
 <body class="theme-light">
-  <div id="authGate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="authGateTitle">
+  <div id="authLoading" class="auth-loading" role="status" aria-live="polite" aria-label="Checking your sign-in status">
+    <div class="auth-loading-card">
+      <span class="auth-loading-spinner" aria-hidden="true"></span>
+      <span>Checking your sign-in status…</span>
+    </div>
+  </div>
+  <div id="authGate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="authGateTitle" hidden>
     <section class="auth-card">
       <div class="auth-card-brand">BrandGuard AI</div>
       <h1 id="authGateTitle">Sign in to continue</h1>
@@ -552,6 +558,13 @@
           <div id="revisionsList" class="revisions-container">
             <!-- Dynamically populated -->
           </div>
+          <div class="pagination-controls" aria-label="Revision history pages">
+            <span id="revisionPaginationStatus" role="status" aria-live="polite"></span>
+            <div>
+              <button id="previousRevisionPageBtn" class="btn btn-outline btn-sm" type="button">Previous</button>
+              <button id="nextRevisionPageBtn" class="btn btn-outline btn-sm" type="button">Next</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -900,6 +913,13 @@
           <p class="modal-desc">Assign user, reviewer, or admin access to registered accounts.</p>
           <p id="roleManagementMessage" class="role-management-message" role="status" aria-live="polite"></p>
           <div id="roleManagementList" class="role-management-list"></div>
+          <div class="pagination-controls" aria-label="User account pages">
+            <span id="roleUsersPaginationStatus" role="status" aria-live="polite"></span>
+            <div>
+              <button id="previousRoleUsersPageBtn" class="btn btn-outline btn-sm" type="button">Previous</button>
+              <button id="nextRoleUsersPageBtn" class="btn btn-outline btn-sm" type="button">Next</button>
+            </div>
+          </div>
           <div class="modal-footer">
             <button id="refreshRoleUsersBtn" class="btn btn-outline" type="button">Refresh</button>
             <button id="roleManagementDoneBtn" class="btn btn-primary" type="button">Done</button>

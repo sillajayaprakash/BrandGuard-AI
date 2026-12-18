@@ -12,8 +12,9 @@ Before any database write, independently verify again that the selected project 
 
 1. `supabase/brandguard_user_roles.sql`
 2. `supabase/brandguard_revisions.sql`
+3. `supabase/brandguard_rules.sql`
 
-Do not copy or maintain a second version of either migration in this document. Apply each as a migration operation, separately from the read-only checks below. After the role migration, bootstrap the first admin only for a verified Auth user UUID, using the commented instructions in `brandguard_user_roles.sql`.
+Do not copy or maintain a second version of any migration in this document. Apply each file verbatim as a separate migration operation, then run the read-only checks below. After the role migration, bootstrap the first admin only for a verified Auth user UUID, using the commented instructions in `brandguard_user_roles.sql`.
 
 Configure the app server for this same disposable project with `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`. Keep `SUPABASE_SERVICE_ROLE_KEY` server-side; never commit it or expose it to browser code or API responses. Set `APP_ORIGIN` only if a custom origin requires it. `GEMINI_API_KEY` is optional and unrelated to revision persistence.
 
@@ -104,6 +105,8 @@ order by role_name;
 ```
 
 **Expected:** `anon` and `authenticated` have no table privileges. `service_role` has `SELECT`, `INSERT`, and `UPDATE`, but not `DELETE`, matching the migration's explicit grants. RLS remains enabled regardless of the service-role grant.
+
+`has_table_privilege` reports effective privileges, including privileges granted to `PUBLIC`. The role migration explicitly revokes table privileges from `PUBLIC` as well as the named browser roles; this check guards against unexpected effective access.
 
 **Failure:** browser roles have any table privilege, or service-role privileges differ from the migration. Do not proceed with role tests until resolved.
 
@@ -196,6 +199,64 @@ order by ordinal_position;
 
 **Expected:** `id` UUID; `owner_id` UUID; `version_number` integer; `title` text; `preset_id` text; `content` text; `score` integer; `status` text; `issues_count`, `critical_count`, `warning_count`, and `advisory_count` integers; `author` and `notes` text; `reviewed_by` UUID; `reviewed_at` timestamp with time zone; and `created_at` timestamp with time zone. `id`, `owner_id`, `version_number`, `title`, `content`, `score`, `status`, all issue counts, `author`, and `created_at` are non-null. Stop if the schema differs from the migration.
 
+Check constraints and indexes:
+
+```sql
+select constraint_row.conname,
+       constraint_row.contype,
+       pg_catalog.pg_get_constraintdef(constraint_row.oid) as definition
+from pg_catalog.pg_constraint as constraint_row
+join pg_catalog.pg_class as table_row
+  on table_row.oid = constraint_row.conrelid
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = table_row.relnamespace
+where schema_row.nspname = 'public'
+  and table_row.relname = 'brandguard_revisions'
+order by constraint_row.contype, constraint_row.conname;
+
+select indexname, indexdef
+from pg_catalog.pg_indexes
+where schemaname = 'public'
+  and tablename = 'brandguard_revisions'
+order by indexname;
+```
+
+**Expected:** primary key on `id`; foreign keys `owner_id -> auth.users(id) ON DELETE CASCADE` and `reviewed_by -> auth.users(id) ON DELETE SET NULL`; checks for positive `version_number`, maximum `content` length, score from 0 to 100, valid status, and non-negative issue counts. The indexes include the unique `(owner_id, version_number)` index and the owner/created and status/created indexes. Verify definitions rather than relying on generated constraint names.
+
+Check the version trigger and function:
+
+```sql
+select trigger_row.tgname as trigger_name,
+       procedure_row.proname as function_name,
+       pg_catalog.pg_get_triggerdef(trigger_row.oid) as trigger_definition
+from pg_catalog.pg_trigger as trigger_row
+join pg_catalog.pg_class as table_row
+  on table_row.oid = trigger_row.tgrelid
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = table_row.relnamespace
+join pg_catalog.pg_proc as procedure_row
+  on procedure_row.oid = trigger_row.tgfoid
+where not trigger_row.tgisinternal
+  and schema_row.nspname = 'public'
+  and table_row.relname = 'brandguard_revisions'
+order by trigger_row.tgname;
+
+select procedure_row.proname,
+       procedure_row.prosecdef as security_definer,
+       procedure_row.proconfig as function_settings,
+       pg_catalog.has_function_privilege('anon', procedure_row.oid, 'EXECUTE') as anon_can_execute,
+       pg_catalog.has_function_privilege('authenticated', procedure_row.oid, 'EXECUTE') as authenticated_can_execute
+from pg_catalog.pg_proc as procedure_row
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = procedure_row.pronamespace
+where schema_row.nspname = 'public'
+  and procedure_row.proname = 'brandguard_assign_revision_version';
+```
+
+**Expected:** `brandguard_revisions_assign_version` is a `BEFORE INSERT` trigger invoking `brandguard_assign_revision_version`. The function is not `SECURITY DEFINER`, has an empty `search_path`, and cannot be directly executed by `anon` or `authenticated`. The trigger runs on inserts authorized through the table grant; the function does not need a browser `EXECUTE` grant.
+
+**Failure:** missing/different constraint, index, trigger, function settings, or browser execute privilege. Stop before fixture writes.
+
 ```sql
 select relation.relrowsecurity as rls_enabled,
        relation.relforcerowsecurity as rls_forced
@@ -218,6 +279,105 @@ order by role_name;
 
 **Expected:** RLS is enabled; no policies are present; `anon` and `authenticated` have no table privileges; `service_role` has `SELECT`, `INSERT`, `UPDATE`, and `DELETE`. These grants permit the trusted backend's service client to work; request ownership and reviewer permissions are enforced by the authenticated application server. Do not proceed if browser roles have privileges or a policy is present.
 
+#### Brand-rules table, constraints, indexes, trigger, grants, and RLS
+
+Check the exact columns:
+
+```sql
+select column_name, data_type, is_nullable, column_default
+from information_schema.columns
+where table_schema = 'public'
+  and table_name = 'brandguard_rules'
+order by ordinal_position;
+```
+
+**Expected:** exactly `owner_id` (UUID, non-null), `preset_id` (text, non-null), `rules` (JSONB, non-null), `created_at` (timestamp with time zone, non-null, default `now()`), and `updated_at` (timestamp with time zone, non-null, default `now()`).
+
+Check the primary key, foreign key, and checks:
+
+```sql
+select constraint_row.conname,
+       constraint_row.contype,
+       pg_catalog.pg_get_constraintdef(constraint_row.oid) as definition
+from pg_catalog.pg_constraint as constraint_row
+join pg_catalog.pg_class as table_row
+  on table_row.oid = constraint_row.conrelid
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = table_row.relnamespace
+where schema_row.nspname = 'public'
+  and table_row.relname = 'brandguard_rules'
+order by constraint_row.contype, constraint_row.conname;
+```
+
+**Expected:** primary key on `(owner_id, preset_id)`; foreign key `owner_id -> auth.users(id) ON DELETE CASCADE`; check that `preset_id` length is 1 through 100; and check that `rules` is a JSON object.
+
+Check indexes and the timestamp trigger:
+
+```sql
+select indexname, indexdef
+from pg_catalog.pg_indexes
+where schemaname = 'public'
+  and tablename = 'brandguard_rules'
+order by indexname;
+
+select trigger_row.tgname as trigger_name,
+       procedure_row.proname as function_name,
+       pg_catalog.pg_get_triggerdef(trigger_row.oid) as trigger_definition
+from pg_catalog.pg_trigger as trigger_row
+join pg_catalog.pg_class as table_row
+  on table_row.oid = trigger_row.tgrelid
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = table_row.relnamespace
+join pg_catalog.pg_proc as procedure_row
+  on procedure_row.oid = trigger_row.tgfoid
+where not trigger_row.tgisinternal
+  and schema_row.nspname = 'public'
+  and table_row.relname = 'brandguard_rules'
+order by trigger_row.tgname;
+
+select procedure_row.proname,
+       procedure_row.prosecdef as security_definer,
+       procedure_row.proconfig as function_settings,
+       pg_catalog.has_function_privilege('anon', procedure_row.oid, 'EXECUTE') as anon_can_execute,
+       pg_catalog.has_function_privilege('authenticated', procedure_row.oid, 'EXECUTE') as authenticated_can_execute
+from pg_catalog.pg_proc as procedure_row
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = procedure_row.pronamespace
+where schema_row.nspname = 'public'
+  and procedure_row.proname = 'brandguard_set_rules_updated_at';
+```
+
+**Expected:** the primary-key index covers `(owner_id, preset_id)`. Trigger `brandguard_rules_updated_at` is `BEFORE UPDATE` and invokes `brandguard_set_rules_updated_at`. The function is not `SECURITY DEFINER`, has an empty `search_path`, and cannot be directly executed by browser roles.
+
+Check RLS, policies, and effective table privileges:
+
+```sql
+select relation.relrowsecurity as rls_enabled,
+       relation.relforcerowsecurity as rls_forced
+from pg_catalog.pg_class as relation
+join pg_catalog.pg_namespace as schema_row
+  on schema_row.oid = relation.relnamespace
+where schema_row.nspname = 'public'
+  and relation.relname = 'brandguard_rules';
+
+select policyname, roles, cmd, qual, with_check
+from pg_catalog.pg_policies
+where schemaname = 'public'
+  and tablename = 'brandguard_rules';
+
+select role_name,
+       pg_catalog.has_table_privilege(role_name::name, 'public.brandguard_rules', 'SELECT') as can_select,
+       pg_catalog.has_table_privilege(role_name::name, 'public.brandguard_rules', 'INSERT') as can_insert,
+       pg_catalog.has_table_privilege(role_name::name, 'public.brandguard_rules', 'UPDATE') as can_update,
+       pg_catalog.has_table_privilege(role_name::name, 'public.brandguard_rules', 'DELETE') as can_delete
+from (values ('anon'), ('authenticated'), ('service_role')) as roles(role_name)
+order by role_name;
+```
+
+**Expected:** RLS is enabled; there are no policies; `anon` and `authenticated` have no table privileges; `service_role` has `SELECT`, `INSERT`, `UPDATE`, and `DELETE`. Browser access remains denied; the trusted server scopes every operation to the verified owner ID.
+
+**Failure:** missing/different schema constraints, index or trigger; an executable trigger function grant to browser roles; RLS disabled; any policy present; or effective table privileges that differ from the expected roles. Stop before creating fixtures.
+
 ## Section 2 — Create synthetic fixtures and test role assignment
 
 ### Safeguards and user creation
@@ -226,7 +386,7 @@ Before creating users or role rows, re-check in the Supabase Dashboard that the 
 
 #### Optional local fixture script (Windows)
 
-The repository includes `scripts/create_disposable_auth_fixtures.js` for creating the six Auth users. It requires the project approval file and a UUID registry in the ignored `.local` directory. Before each run:
+The repository includes `scripts/create_disposable_auth_fixtures.js` for reconciling the six allowlisted Auth fixtures. It requires the project approval file and uses an optional UUID registry in the ignored `.local` directory. Before each run:
 
 1. Open the Supabase Dashboard and independently verify that the selected project is the disposable **BrandGuard-AI-Test** project. Copy its project reference from the Dashboard; do not derive it from `SUPABASE_URL`.
 2. Create `.local\disposable-project-approval.json` manually with exactly this JSON shape, replacing the placeholder with the Dashboard reference:
@@ -250,41 +410,108 @@ The repository includes `scripts/create_disposable_auth_fixtures.js` for creatin
    ```
 
    Inspect both `icacls` results and confirm only the intended principals have access, with no write permission on the approval file. The script also checks that its process cannot write that file. ACLs protect against ordinary access by other Windows accounts; they do not protect against administrators, malware running as the current user, or copies made by backup/sync tools. `chmod` alone is not a substitute for NTFS ACLs.
-4. From the project directory, after independently comparing the approved reference with the Dashboard again, run `node --env-file-if-exists=.env scripts/create_disposable_auth_fixtures.js --confirm-project-ref <reference-from-dashboard>`. The script compares all three references before listing users or creating any. It records only UUIDs returned by Auth Admin `createUser`; reruns verify those IDs by Auth Admin lookup. It never adopts an account by email or metadata. If an API call has an ambiguous outcome and the UUID was not durably recorded, stop and reconcile manually in the Dashboard; the script will not infer that identity later.
+4. From the project directory, after independently comparing the approved reference with the Dashboard again, first run the read-only preflight:
 
-Create six users using the **Auth Admin API for that disposable project** from a trusted server-side/local administrative context. With the Supabase client, the operation is `supabase.auth.admin.createUser({ email, password, email_confirm: true })`; use a unique test-only email and password for each account, and read the returned `data.user.id`. The operation requires the project's administrative credential, which must remain in a private environment/configuration store; never place it in frontend code, source files, or this plan, and never print it. Do not create users by inserting into `auth.users`.
+   ```powershell
+   node --env-file-if-exists=.env scripts/create_disposable_auth_fixtures.js --preflight-only --confirm-project-ref <reference-from-dashboard>
+   ```
 
-For each successful Auth Admin API response, record its returned `user.id` exactly and map it to the fixture label below. These IDs are generated by Supabase; do not guess or construct them.
+   Preflight validates the approval, URL, confirmation, and server configuration, then lists Auth users with the bounded pagination safeguards. It prints only sanitized categories and fixture labels. It does not create Auth users or write the registry. Review that all five required accounts are verified and note whether `ADMIN_A` is already present. If preflight fails, stop and investigate before continuing.
 
-| Fixture label | Actual UUID returned by Auth Admin API | Initial role |
-|---|---|---|
-| `ADMIN_A` | Record returned UUID | `admin` |
-| `ADMIN_B` | Record returned UUID | `admin` |
-| `USER_C` | Record returned UUID | `user` |
-| `USER_D` | Record returned UUID | `user` |
-| `USER_E` | Record returned UUID | `user` |
-| `USER_F` | Record returned UUID | `user` |
+   Only after preflight succeeds and the project has been independently re-confirmed, a normal run may create the allowlisted `ADMIN_A` if it is missing:
 
-Confirm all six accounts exist in the disposable project's Auth Users page and that every recorded UUID matches its returned Auth Admin API user ID before continuing.
+   ```powershell
+   node --env-file-if-exists=.env scripts/create_disposable_auth_fixtures.js --confirm-project-ref <reference-from-dashboard>
+   ```
+
+   The script compares the approval, URL, and confirmation references before listing users. It paginates through Auth Admin users, detects repeated IDs, and stops after 100 pages. The fixture allowlist is fixed and is not derived from the project reference:
+
+   | Fixture label | Exact email | Required action | Initial role |
+   |---|---|---|---|
+   | `ADMIN_A` | `admin-a@brandguard-test.invalid` | Create only if absent | `admin` |
+   | `ADMIN_B` | `admin-b@brandguard-test.invalid` | Must already exist; adopt exact match | `admin` |
+   | `USER_C` | `user-c@brandguard-test.invalid` | Must already exist; adopt exact match | `user` |
+   | `USER_D` | `user-d@brandguard-test.invalid` | Must already exist; adopt exact match | `user` |
+   | `USER_E` | `user-e@brandguard-test.invalid` | Must already exist; adopt exact match | `user` |
+   | `USER_F` | `user-f@brandguard-test.invalid` | Must already exist; adopt exact match | `user` |
+
+   Before any registry write or creation, the script requires exactly one valid Auth record for each of `ADMIN_B` and `USER_C` through `USER_F`, and validates every registry UUID against the record at that label's exact allowlisted email. It adopts only exact allowlist matches. Other accounts, including personal Gmail and unrelated addresses, are ignored and never passed to create/update/delete operations. A missing required account, duplicate allowlist email, or registry mismatch stops before writes. An absent `ADMIN_A` may be created; it is the only account the script can create. The registry continues to store fixture-label-to-UUID mappings under the approved project reference; old or mismatched IDs stop reconciliation.
+
+   Output contains fixture labels and statuses. Sanitized diagnostics contain only an operation category, a fixed error code, and a fixture label (or `ALL` for project-wide preflight/list failures); raw errors, URLs, credentials, passwords, and Auth records are not logged. After the `ADMIN_A` create call errors, times out, or returns an unusable result, its status is `OUTCOME_UNKNOWN`: the account may already exist. A later run performs a fresh complete listing and adopts a unique exact match rather than assuming the create failed. If registry persistence fails, `ADOPTED_UNRECORDED` or `CREATED_UNRECORDED` identifies the known account, and an unattempted `ADMIN_A` remains `NOT_ATTEMPTED`. No account is automatically deleted. Do not edit the registry manually. If a fresh listing still shows a mismatch or ambiguous result, stop and reconcile manually in the Dashboard.
+
+Use the script only for the allowlisted `ADMIN_A` account if it is confirmed missing; do not create or alter the other five accounts. Any manual Auth Admin operation must be performed only from a trusted server-side/local administrative context, with credentials kept private and never printed. Do not create users by inserting into `auth.users`.
+
+For each existing or newly created fixture, record its actual Auth `user.id` exactly and map it to the fixture label below. These IDs are generated by Supabase; do not guess or construct them.
+
+| Fixture label | Exact email | Actual Auth UUID | Initial role |
+|---|---|---|---|
+| `ADMIN_A` | `admin-a@brandguard-test.invalid` | Record actual UUID | `admin` |
+| `ADMIN_B` | `admin-b@brandguard-test.invalid` | Record actual UUID | `admin` |
+| `USER_C` | `user-c@brandguard-test.invalid` | Record actual UUID | `user` |
+| `USER_D` | `user-d@brandguard-test.invalid` | Record actual UUID | `user` |
+| `USER_E` | `user-e@brandguard-test.invalid` | Record actual UUID | `user` |
+| `USER_F` | `user-f@brandguard-test.invalid` | Record actual UUID | `user` |
+
+Confirm all six accounts exist in the disposable project's Auth Users page and that every recorded UUID matches the Auth user at the corresponding allowlisted email before continuing.
 
 ### Trusted one-time role bootstrap
 
-The first two admin rows must be bootstrapped manually by a trusted operator in the disposable project's SQL Editor after the migration has been applied and the UUID mapping has been checked. Use the actual returned UUIDs for `ADMIN_A`, `ADMIN_B`, and `USER_C` through `USER_F`; set `assigned_by` to `null` for this one-time bootstrap, as shown by the migration's documented bootstrap approach. The table's Auth foreign keys verify that each supplied UUID belongs to an existing Auth user.
+This is a privileged setup operation for a trusted operator. Do not expose a setup endpoint or permit public registration to assign roles. The role migration must already be applied and Section 1's function/grant checks must pass: `brandguard_assign_user_role(uuid,text,uuid)` is executable by `service_role` only, not browser roles. Use the trusted SQL Editor/database context authorized to call that function; never place its credentials in this document, shell history, browser code, or logs.
 
-The following is a **substitution template, not directly executable as written**. Replace every placeholder with the exact UUID returned by the Auth Admin API for the matching fixture, then re-check the active project before running it. Do not substitute guessed or constructed IDs.
+#### Confirm the project and inspect the local fixture registry
+
+1. In the Supabase Dashboard, select **BrandGuard-AI-Test** and copy its project reference. Independently compare both values with `.local\disposable-project-approval.json`. The approval file must contain exactly `projectName` and `projectRef`, name `BrandGuard-AI-Test`, and the 20-character reference shown by the Dashboard. The SQL Editor must be open for that same project. Stop if any value differs or is uncertain. Do not infer the target from credentials or an environment URL.
+2. From the repository root in PowerShell, run the following local, read-only command. Enter the reference copied from the Dashboard when prompted. It validates the approval and registry using the repository's fixture-safety parser and prints only the six label-to-UUID mappings if all six are present and unique and both files name the confirmed project. Do not redirect or transcript this output; view it locally and keep it private. Do not paste it into tickets, chat, source files, or documentation.
+
+   ```powershell
+   $dashboardRef = Read-Host 'Dashboard project reference for BrandGuard-AI-Test'
+   node -e 'const fs=require("node:fs");const s=require("./scripts/fixture-safety");const a=s.parseApprovalFile(fs.readFileSync(".local/disposable-project-approval.json","utf8"));const r=s.parseFixtureRegistry(fs.readFileSync(".local/disposable-auth-fixtures.json","utf8"));const labels=["ADMIN_A","ADMIN_B","USER_C","USER_D","USER_E","USER_F"];if(a.projectName!=="BrandGuard-AI-Test"||a.projectRef!==process.argv[1]||r.projectRef!==a.projectRef||labels.some(k=>!r.fixtures[k])||new Set(labels.map(k=>r.fixtures[k])).size!==labels.length)process.exit(2);for(const k of labels)console.log(`${k} ${r.fixtures[k]}`)' $dashboardRef
+   Remove-Variable dashboardRef
+   ```
+
+   A nonzero exit or missing label means stop; do not try to repair or guess UUIDs. Reconcile the fixture registry through Section 2's documented process, then repeat the project confirmation. Match each local output label to the same fixture in the SQL calls below. The registry is local sensitive test data even though the command emits no credentials.
+
+#### Assign and verify roles
+
+Immediately before the write, check the SQL Editor's project name and reference against the Dashboard confirmation above. In the SQL Editor, replace each UUID placeholder only with the UUID printed for that exact label. Keep the transaction together. `assigned_by` is `null` for this trusted initial bootstrap. These RPC calls upsert only the six named role rows and set the desired role; they do not delete role rows or touch other users.
 
 ```sql
-insert into public.brandguard_user_roles (user_id, role, assigned_by)
-values
-  ('<ADMIN_A_UUID>'::uuid, 'admin', null),
-  ('<ADMIN_B_UUID>'::uuid, 'admin', null),
-  ('<USER_C_UUID>'::uuid, 'user', null),
-  ('<USER_D_UUID>'::uuid, 'user', null),
-  ('<USER_E_UUID>'::uuid, 'user', null),
-  ('<USER_F_UUID>'::uuid, 'user', null);
+begin;
+
+select * from public.brandguard_assign_user_role('<ADMIN_A_UUID>'::uuid, 'admin', null::uuid);
+select * from public.brandguard_assign_user_role('<ADMIN_B_UUID>'::uuid, 'admin', null::uuid);
+select * from public.brandguard_assign_user_role('<USER_C_UUID>'::uuid, 'user', null::uuid);
+select * from public.brandguard_assign_user_role('<USER_D_UUID>'::uuid, 'user', null::uuid);
+select * from public.brandguard_assign_user_role('<USER_E_UUID>'::uuid, 'user', null::uuid);
+select * from public.brandguard_assign_user_role('<USER_F_UUID>'::uuid, 'user', null::uuid);
+
+commit;
 ```
 
-The bootstrap is a privileged setup operation, not a browser operation. Do not expose a setup endpoint or permit public registration to assign a role. The SQL Editor statement must not be run until every placeholder is replaced with the matching captured UUID. Verify the inserted rows and roles before using the application. Do not bootstrap a role for an ID that was not returned for one of these six synthetic users.
+If any call errors, do not commit; roll back the open transaction, inspect the error without copying UUIDs or credentials into logs, and resolve the cause before retrying. The function maps a missing Auth user to `USER_NOT_FOUND`, rejects invalid roles, and protects the final admin. If the SQL Editor reports an uncertain transaction outcome (for example, a connection interruption), do not blindly rerun: first run the read-only verification query below and confirm the project again.
+
+After a successful commit, run this read-only verification query using the same six locally obtained UUIDs. It must return exactly six rows with the fixture labels and expected roles shown. Stop if a row is missing, duplicated, or has a different role; investigate before application testing.
+
+```sql
+with expected(fixture, user_id, expected_role) as (
+  values
+    ('ADMIN_A', '<ADMIN_A_UUID>'::uuid, 'admin'),
+    ('ADMIN_B', '<ADMIN_B_UUID>'::uuid, 'admin'),
+    ('USER_C',  '<USER_C_UUID>'::uuid,  'user'),
+    ('USER_D',  '<USER_D_UUID>'::uuid,  'user'),
+    ('USER_E',  '<USER_E_UUID>'::uuid,  'user'),
+    ('USER_F',  '<USER_F_UUID>'::uuid,  'user')
+)
+select expected.fixture,
+       expected.expected_role,
+       roles.role as actual_role,
+       roles.user_id is not null and roles.role = expected.expected_role as role_matches
+from expected
+left join public.brandguard_user_roles as roles on roles.user_id = expected.user_id
+order by expected.fixture;
+```
+
+The function is safe to rerun for these same six identities: it upserts each row to the requested role and sets `assigned_by` to `null` again. A rerun can therefore overwrite a later role change on one of these six accounts; rerun only when restoring the documented initial state. It has no effect on unrelated users. The last-admin guard may reject a demotion if these changes would remove the final admin; roll back the transaction and resolve the fixture state rather than bypassing the guard. This procedure does not create Auth users or alter the role migration/permissions.
 
 ### Role assignment tests
 

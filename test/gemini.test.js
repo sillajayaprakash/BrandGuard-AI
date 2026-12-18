@@ -51,6 +51,26 @@ async function runGeminiTests() {
     assert.strictEqual(resWhitespace.code, 'INVALID_INPUT');
   });
 
+  await run('Rejects oversized content before invoking the Gemini client', async () => {
+    const originalLimit = process.env.GEMINI_MAX_INPUT_CHARS;
+    let providerCalls = 0;
+    try {
+      process.env.GEMINI_MAX_INPUT_CHARS = '10';
+      const result = await geminiChecker.analyzeWithGemini({
+        text: '01234567890',
+        rules: PRESETS.apexTech,
+        clientOverride: { interactions: { create: async () => { providerCalls++; return {}; } } }
+      });
+      assert.equal(geminiChecker.getMaxInputChars(), 10);
+      assert.equal(result.success, false);
+      assert.equal(result.code, 'INPUT_TOO_LARGE');
+      assert.equal(providerCalls, 0);
+    } finally {
+      if (originalLimit === undefined) delete process.env.GEMINI_MAX_INPUT_CHARS;
+      else process.env.GEMINI_MAX_INPUT_CHARS = originalLimit;
+    }
+  });
+
   // 3. Missing API key handling
   await run('Gracefully handles missing or unconfigured GEMINI_API_KEY', async () => {
     const originalKey = process.env.GEMINI_API_KEY;

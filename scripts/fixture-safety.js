@@ -1,7 +1,15 @@
 'use strict';
 
 const PROJECT_NAME = 'BrandGuard-AI-Test';
-const FIXTURES = Object.freeze(['ADMIN_A', 'ADMIN_B', 'USER_C', 'USER_D', 'USER_E', 'USER_F']);
+const FIXTURE_EMAILS = Object.freeze({
+  ADMIN_A: 'admin-a@brandguard-test.invalid',
+  ADMIN_B: 'admin-b@brandguard-test.invalid',
+  USER_C: 'user-c@brandguard-test.invalid',
+  USER_D: 'user-d@brandguard-test.invalid',
+  USER_E: 'user-e@brandguard-test.invalid',
+  USER_F: 'user-f@brandguard-test.invalid'
+});
+const FIXTURES = Object.freeze(Object.keys(FIXTURE_EMAILS));
 const PROJECT_REF_PATTERN = /^[a-z0-9]{20}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -46,8 +54,12 @@ function parseFixtureRegistry(contents) {
     throw new Error('invalid-registry');
   }
   const fixtures = {};
+  const ids = new Set();
   for (const [label, id] of Object.entries(parsed.fixtures)) {
-    if (!UUID_PATTERN.test(id)) throw new Error('invalid-registry');
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id) || ids.has(id)) {
+      throw new Error('invalid-registry');
+    }
+    ids.add(id);
     fixtures[label] = id;
   }
   return { version: 1, projectRef: parsed.projectRef, fixtures };
@@ -66,6 +78,7 @@ function registryWithFixture(registry, label, id) {
 
 module.exports = {
   FIXTURES,
+  FIXTURE_EMAILS,
   PROJECT_NAME,
   isValidProjectRef,
   parseApprovalFile,

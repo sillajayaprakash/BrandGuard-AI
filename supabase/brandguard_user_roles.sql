@@ -25,7 +25,7 @@ for each row execute function public.brandguard_set_role_updated_at();
 revoke all on function public.brandguard_set_role_updated_at() from public, anon, authenticated;
 
 alter table public.brandguard_user_roles enable row level security;
-revoke all on table public.brandguard_user_roles from anon, authenticated, service_role;
+revoke all on table public.brandguard_user_roles from public, anon, authenticated, service_role;
 grant select, insert, update on table public.brandguard_user_roles to service_role;
 
 -- No policies are intentionally created: browser roles have no direct table access.

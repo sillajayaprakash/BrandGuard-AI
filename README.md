@@ -36,6 +36,7 @@ Apply the SQL files in the Supabase SQL Editor, in this order:
 
 1. `supabase/brandguard_user_roles.sql`
 2. `supabase/brandguard_revisions.sql`
+3. `supabase/brandguard_rules.sql`
 
 Use the intended Supabase project and verify its project reference before applying SQL. For testing, use only an independently verified disposable project, never production. The application does not apply migrations automatically. See [supabase/brandguard_revisions.md](supabase/brandguard_revisions.md) and [supabase/disposable_role_tests.md](supabase/disposable_role_tests.md) for schema checks and end-to-end procedures.
 
@@ -73,6 +74,16 @@ npm test
 ```
 
 The automated test suite passed in the current development environment. These tests use mocks for database-backed behavior; real database concurrency behavior and Clear History deletion/persistence verification remain incomplete. Do not treat automated test success as proof that either migration is applied or that a real Supabase project has passed integration testing. Follow the disposable-project procedure in `supabase/disposable_role_tests.md` before relying on database behavior.
+
+## Migration rollback
+
+Migrations are intentionally additive and must be removed in reverse order with a trusted SQL Editor session:
+
+1. Drop `public.brandguard_rules` and `public.brandguard_set_rules_updated_at` after restoring the application to a browser-only rule configuration.
+2. Drop `brandguard_revisions_assign_version` and `brandguard_assign_revision_version`, then drop `brandguard_revisions` and its indexes.
+3. Remove `brandguard_user_roles_preserve_last_admin`, `brandguard_assign_user_role`, `brandguard_prevent_last_admin_delete`, `brandguard_set_role_updated_at`, and finally `brandguard_user_roles`.
+
+Always export/verify data and confirm the disposable or production project reference before rollback. Rollback deletes persistent revisions or role mappings and can remove access-control records.
 
 ## Project files
 

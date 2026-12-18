@@ -20,10 +20,36 @@ create table if not exists public.brandguard_revisions (
   created_at timestamptz not null default now()
 );
 
+create unique index if not exists brandguard_revisions_owner_version_uidx
+  on public.brandguard_revisions (owner_id, version_number);
+
 create index if not exists brandguard_revisions_owner_created_idx
   on public.brandguard_revisions (owner_id, created_at desc);
 create index if not exists brandguard_revisions_status_created_idx
   on public.brandguard_revisions (status, created_at desc);
+
+create or replace function public.brandguard_assign_revision_version()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(new.owner_id::text));
+  select COALESCE(pg_catalog.max(revisions.version_number), 0) + 1
+    into new.version_number
+    from public.brandguard_revisions as revisions
+   where revisions.owner_id = new.owner_id;
+  new.title := 'Revision #' || new.version_number::text;
+  return new;
+end;
+$$;
+
+drop trigger if exists brandguard_revisions_assign_version on public.brandguard_revisions;
+create trigger brandguard_revisions_assign_version
+before insert on public.brandguard_revisions
+for each row execute function public.brandguard_assign_revision_version();
+
+revoke all on function public.brandguard_assign_revision_version() from public, anon, authenticated;
 
 alter table public.brandguard_revisions enable row level security;
 revoke all on table public.brandguard_revisions from public, anon, authenticated;

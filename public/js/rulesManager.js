@@ -7,6 +7,10 @@ window.BrandRulesManager = (function () {
   const STORAGE_KEY = 'brandguard_custom_rules_v1';
   let activePresetKey = 'apexTech';
   let activeRules = null;
+  let currentOwnerId = null;
+  let activeScopeKey = null;
+  const initializedScopes = new Set();
+  const initializationPromises = new Map();
 
   /**
    * Clone a preset from PRESETS deep copy
@@ -19,9 +23,14 @@ window.BrandRulesManager = (function () {
   /**
    * Initialize rules from localStorage or fallback to default preset
    */
-  function init(presetKey = 'apexTech') {
+  function init(presetKey = 'apexTech', ownerId = currentOwnerId) {
     activePresetKey = presetKey;
-    const saved = localStorage.getItem(`${STORAGE_KEY}_${presetKey}`);
+    currentOwnerId = ownerId || null;
+    const scopeKey = currentOwnerId ? `${STORAGE_KEY}_${currentOwnerId}_${presetKey}` : `${STORAGE_KEY}_${presetKey}`;
+    if (initializedScopes.has(scopeKey) && activeScopeKey === scopeKey) return Promise.resolve(activeRules);
+    if (initializationPromises.has(scopeKey)) return initializationPromises.get(scopeKey);
+    activeScopeKey = scopeKey;
+    const saved = localStorage.getItem(scopeKey);
     if (saved) {
       try {
         activeRules = JSON.parse(saved);
@@ -31,8 +40,28 @@ window.BrandRulesManager = (function () {
     } else {
       activeRules = clonePreset(presetKey);
     }
-    save();
-    return activeRules;
+    const initialization = (async () => {
+      let synchronized = !window.BrandGuardAuth;
+      if (window.BrandGuardAuth) {
+        try {
+          const response = await window.BrandGuardAuth.apiFetch(`/api/brand-rules?presetId=${encodeURIComponent(presetKey)}`);
+          const result = await response.json().catch(() => ({}));
+          synchronized = response.ok;
+          if (response.ok && result.rules && activeScopeKey === scopeKey) {
+            activeRules = result.rules;
+            localStorage.setItem(scopeKey, JSON.stringify(activeRules));
+          } else if (!response.ok) {
+            console.warn('[BrandGuard] Server brand rules unavailable; using local rules.');
+          }
+        } catch (error) {
+          console.warn('[BrandGuard] Could not synchronize brand rules.', error);
+        }
+      }
+      if (synchronized) initializedScopes.add(scopeKey);
+      return activeScopeKey === scopeKey ? activeRules : null;
+    })().finally(() => initializationPromises.delete(scopeKey));
+    initializationPromises.set(scopeKey, initialization);
+    return initialization;
   }
 
   function getActiveRules() {
@@ -48,19 +77,48 @@ window.BrandRulesManager = (function () {
 
   function setPreset(presetKey) {
     activePresetKey = presetKey;
-    init(presetKey);
+    init(presetKey, currentOwnerId);
   }
 
-  function save() {
+  async function save() {
     if (activeRules) {
-      localStorage.setItem(`${STORAGE_KEY}_${activePresetKey}`, JSON.stringify(activeRules));
+      const scopeKey = currentOwnerId
+        ? `${STORAGE_KEY}_${currentOwnerId}_${activePresetKey}`
+        : `${STORAGE_KEY}_${activePresetKey}`;
+      localStorage.setItem(scopeKey, JSON.stringify(activeRules));
+      if (window.BrandGuardAuth) {
+        try {
+          const response = await window.BrandGuardAuth.apiFetch('/api/brand-rules', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ presetId: activePresetKey, rules: activeRules })
+          });
+          if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            const reason = typeof result.error === 'string' ? result.error : 'The server rejected the update.';
+            console.error(`[BrandGuard] Brand rules are saved locally, but server persistence failed (HTTP ${response.status}): ${reason}`);
+            return false;
+          }
+          return true;
+        } catch (error) {
+          console.error(`[BrandGuard] Brand rules are saved locally, but server persistence failed: ${error?.message || 'Network error.'}`);
+          return false;
+        }
+      }
     }
+    return true;
   }
 
   function resetToPresetDefaults() {
     activeRules = clonePreset(activePresetKey);
     save();
     return activeRules;
+  }
+
+  function clearOwnerState(ownerId = null) {
+    activeRules = null;
+    activeScopeKey = null;
+    if (!ownerId) currentOwnerId = null;
   }
 
   // --- CRUD Operations ---
@@ -152,6 +210,7 @@ window.BrandRulesManager = (function () {
     getActivePresetKey,
     setPreset,
     resetToPresetDefaults,
+    clearOwnerState,
     addForbiddenPhrase,
     addUnsupportedClaim,
     addPreferredPhrase,

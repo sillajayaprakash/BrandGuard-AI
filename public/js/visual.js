@@ -361,7 +361,9 @@ const VisualChecker = (function() {
   }
 
   function renderFinding(finding) {
-    const severityClass = `severity-${finding.severity}`;
+    const safeSeverity = String(finding.severity || 'advisory').replace(/[^a-z0-9_-]/gi, '');
+    const safeCategory = String(finding.category || 'other').replace(/[^a-z0-9_-]/gi, '');
+    const severityClass = `severity-${safeSeverity}`;
     const typeIcon = finding.type === 'visual' ? '🎨' : '♿';
     const categoryLabel = finding.categoryLabel || finding.category;
     const engine = finding.engine || (finding.automated === false ? 'ai' : 'deterministic');
@@ -394,14 +396,14 @@ const VisualChecker = (function() {
     ` : '';
 
     return `
-      <div class="issue-card ${severityClass}" data-category="${finding.category}" data-severity="${finding.severity}">
+      <div class="issue-card ${severityClass}" data-category="${escapeHtml(safeCategory)}" data-severity="${escapeHtml(safeSeverity)}">
         <div class="issue-header">
           <div class="issue-main">
             <span class="issue-type-icon">${typeIcon}</span>
             <span class="issue-category">${escapeHtml(categoryLabel)}</span>
             ${engineBadge}
             ${reviewBadge}
-            <span class="issue-severity ${severityClass}">${finding.severity.toUpperCase()}</span>
+            <span class="issue-severity ${severityClass}">${escapeHtml(safeSeverity.toUpperCase())}</span>
           </div>
           <div class="issue-confidence">Confidence: ${Math.round((finding.confidence || 0.8) * 100)}%</div>
         </div>

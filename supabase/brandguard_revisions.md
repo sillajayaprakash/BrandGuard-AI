@@ -6,14 +6,19 @@ All database setup and verification described here must use a separate, empty Su
 
 ## Migration order
 
-Using the verified disposable project's SQL Editor and a trusted project administrator, apply the current repository migration files verbatim, in this order:
+The prerequisites are a separate, empty disposable Supabase project with its standard `auth.users` table and the Supabase roles `anon`, `authenticated`, and `service_role`, plus a trusted project administrator to use its SQL Editor. Before any write, independently confirm the selected project name and reference in the Dashboard. Apply each current repository migration file verbatim as a separate operation, in this order:
 
 1. `supabase/brandguard_user_roles.sql`
 2. `supabase/brandguard_revisions.sql`
+3. `supabase/brandguard_rules.sql`
 
-Do not copy the SQL into a second maintained migration source. The first migration creates the role table and protects its last administrator. The second creates persistent revision storage and does not alter the role table, its functions, or its triggers. Neither migration is applied by the application or by this document.
+Do not copy the SQL into a second maintained migration source. The first migration creates the per-user role table, its role-assignment function, and protections against removing the last administrator. RLS is enabled without browser policies; only `service_role` receives table `SELECT`, `INSERT`, and `UPDATE`.
 
-After applying the role migration, create the first admin role only for a verified UUID belonging to an account in this disposable project, following the bootstrap instructions at the bottom of `brandguard_user_roles.sql`.
+The second migration creates persistent revision storage, its owner/version indexes, and a `BEFORE INSERT` trigger that serializes version assignment per owner. RLS is enabled without browser policies; only `service_role` receives table CRUD privileges.
+
+The third migration creates per-owner, per-preset brand-rule storage with JSON-object and preset-ID constraints, plus an `updated_at` trigger. RLS is enabled without browser policies; only `service_role` receives table CRUD privileges. It references `auth.users`; its placement after the role and revision migrations follows the repository's documented setup order.
+
+After each file, run the matching read-only schema checks in `supabase/disposable_role_tests.md` and do not continue if any result differs from the documented expectation. That guide also contains the role authorization and fixture tests; those are separate from schema verification. The first-admin bootstrap is a separate write, not a prerequisite for applying the remaining migrations, and must only be performed for a verified Auth user UUID in this disposable project. Neither migrations nor bootstrap instructions are executed by the application or this document.
 
 ## Server configuration
 
@@ -21,13 +26,13 @@ Configure these variables in the server environment:
 
 - `SUPABASE_URL` — URL of the same Supabase project.
 - `SUPABASE_ANON_KEY` — that project's anon/publishable key, used for access-token verification and browser sign-in.
-- `SUPABASE_SERVICE_ROLE_KEY` — that project's service-role key, used by the server to access role and revision tables.
+- `SUPABASE_SERVICE_ROLE_KEY` — that project's service-role key, used by the server to access role, revision, and brand-rule tables.
 
 `SUPABASE_SERVICE_ROLE_KEY` is a privileged secret. Keep it server-side; never put it in browser code, serve it through an API, commit it, or include it in client configuration. `/api/auth/config` is intended to return only the Supabase URL and publishable key.
 
 Set `APP_ORIGIN` only when the application is served from a custom origin that the server does not already allow. `GEMINI_API_KEY` is optional for AI checks and unrelated to revision persistence.
 
-The revision API returns a storage configuration/unavailable error until the migrations and required server variables are in place. Do not treat a successful build or mocked test as proof that the disposable database has been configured.
+The database-backed APIs return a storage configuration/unavailable error until their required migrations and server variables are in place. Do not treat a successful build or mocked test as proof that the disposable database has been configured.
 
 ## Revision access behavior
 

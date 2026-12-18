@@ -19,7 +19,17 @@ async function runWorkflowTests() {
       apiFetch: async (path, init = {}) => {
         calls.push({ path, init });
         const method = init.method || 'GET';
-        if (method === 'GET') return { ok: true, json: async () => ({ revisions: [...rows] }) };
+        if (method === 'GET') {
+          const request = new URL(path, 'http://localhost');
+          const page = Number(request.searchParams.get('page') || 1);
+          const pageSize = Number(request.searchParams.get('pageSize') || 25);
+          const start = (page - 1) * pageSize;
+          const visibleRows = rows.slice(start, start + pageSize);
+          return { ok: true, json: async () => ({
+            revisions: visibleRows,
+            pagination: { page, pageSize, total: rows.length, hasMore: start + pageSize < rows.length }
+          }) };
+        }
         if (method === 'POST') {
           const body = JSON.parse(init.body);
           if (body.revisionId && denyReview) return { ok: false, json: async () => ({ error: 'Reviewer role required.' }) };
@@ -82,7 +92,7 @@ async function runWorkflowTests() {
     assert.equal(history.getRevisions().filter(item => item.ownerId === 'reviewer-id').length, 1, 'a no-op delete must be detected by reloading from the API');
     ignoreDelete = false;
     await history.clearHistory();
-    assert.equal(calls.at(-1).path, '/api/revisions');
+    assert.equal(calls.at(-1).path, '/api/revisions?page=1&pageSize=25');
     assert.equal(history.getRevisions().length, 1, 'shared history remains visible after clearing the reviewer-owned history');
     assert.equal(history.getRevisions()[0].ownerId, 'owner-id');
     console.log('  ✔ [PASS] Clear History reloads server state and retains other users\' shared revisions');
